@@ -1,0 +1,374 @@
+# ===============================================================
+# OBA Odor K9 — Part 1
+# Chemical Feature → Combinatorial Receptor Coding
+# ===============================================================
+
+import numpy as np
+
+# -------------------------------
+# (1) Chemical feature definition
+# -------------------------------
+# 每个气味用 6 维抽象特征描述（0~1）
+# 这些是“风险相关属性”，而非气味语义
+
+def make_chemical_feature(
+    volatility=0.5,
+    complexity=0.5,
+    irritancy=0.0,
+    familiarity=0.5,
+    decay_assoc=0.0,
+    combustion_assoc=0.0,
+):
+    feat = np.array([
+        volatility,
+        complexity,
+        irritancy,
+        familiarity,
+        decay_assoc,
+        combustion_assoc
+    ], dtype=float)
+    return np.clip(feat, 0.0, 1.0)
+
+
+# ----------------------------------
+# (2) Combinatorial receptor bank
+# ----------------------------------
+# N 个虚拟嗅觉受体，每个对 chemical 特征有随机权重
+# 这是核心的“组合编码”机制
+
+class OdorReceptorBank:
+    def __init__(self, n_receptors=24, n_features=6,
+                 threshold=0.25, seed=42):
+        rng = np.random.default_rng(seed)
+        self.W = rng.uniform(-1.0, 1.0, size=(n_receptors, n_features))
+        self.threshold = threshold
+
+    def activate(self, chem_feat):
+        # 线性投影
+        raw = self.W @ chem_feat
+        # 阈值 + 非线性（ReLU）
+        act = np.maximum(0.0, raw - self.threshold)
+        return act
+
+
+# ----------------------------------
+# (3) Quick sanity test
+# ----------------------------------
+if __name__ == "__main__":
+    # 示例气味：潜在有风险（但不直接决定行为）
+    odor_feat = make_chemical_feature(
+        volatility=0.7,
+        complexity=0.6,
+        irritancy=0.4,
+        familiarity=0.2,
+        decay_assoc=0.5,
+        combustion_assoc=0.0
+    )
+
+    bank = OdorReceptorBank(n_receptors=24)
+
+    receptor_act = bank.activate(odor_feat)
+
+    print("Chemical feature vector:")
+    print(odor_feat)
+    print("\nReceptor activation (sparse code):")
+    print(receptor_act)
+    print("\nActive receptor count:",
+          np.sum(receptor_act > 0))
+# ===============================================================
+# OBA Odor K9 — Part 2 (FINAL, FIXED VERSION)
+# Odor Mitral Dynamics
+# ===============================================================
+
+import numpy as np
+
+# ------------------------------------------------
+# Odor Mitral Layer
+# ------------------------------------------------
+class OdorMitralLayer:
+    def __init__(self,
+                 n_units=4,
+                 alpha=0.4,
+                 inhib=0.25):
+        """
+        n_units : mitral 单元数量（低维结构参数）
+        alpha   : 时间平滑系数 (0~1)
+        inhib   : 侧向抑制强度
+        """
+        self.n_units = n_units
+        self.alpha = alpha
+        self.inhib = inhib
+
+        # 延迟初始化（在 initialize() 中完成）
+        self.W_in = None
+        self.L = None
+        self.state = None
+
+    def initialize(self, n_receptors, seed=1):
+        """
+        初始化受体 → mitral 的投影矩阵
+        """
+        rng = np.random.default_rng(seed)
+
+        # 受体 → mitral 投影
+        self.W_in = rng.uniform(
+            0.0, 1.0,
+            size=(self.n_units, n_receptors)
+        )
+
+        # mitral 初始状态
+        self.state = np.zeros(self.n_units)
+
+        # 侧向抑制矩阵（无自抑）
+        self.L = self.inhib * (
+            np.ones((self.n_units, self.n_units))
+            - np.eye(self.n_units)
+        )
+
+    def step(self, receptor_act):
+        """
+        单步 mitral 动力学更新
+        receptor_act : shape [n_receptors]
+        """
+        drive = self.W_in @ receptor_act
+        lateral = self.L @ self.state
+
+        new_state = (
+            (1.0 - self.alpha) * self.state
+            + self.alpha * np.maximum(0.0, drive - lateral)
+        )
+
+        self.state = new_state
+        return new_state.copy()
+
+
+# ------------------------------------------------
+# Quick temporal test (standalone)
+# ------------------------------------------------
+if __name__ == "__main__":
+
+    # 来自 Part 1 的组件
+    bank = OdorReceptorBank(n_receptors=24)
+
+    odor_feat = make_chemical_feature(
+        volatility=0.7,
+        complexity=0.6,
+        irritancy=0.4,
+        familiarity=0.2,
+        decay_assoc=0.5,
+        combustion_assoc=0.0
+    )
+
+    mitral = OdorMitralLayer(
+        n_units=4,
+        alpha=0.4,
+        inhib=0.25
+    )
+    mitral.initialize(n_receptors=24)
+
+    print("Running mitral dynamics over time:\n")
+
+    for t in range(8):
+        receptor_act = bank.activate(odor_feat)
+        mitral_state = mitral.step(receptor_act)
+        print(f"t={t} | mitral_state = {np.round(mitral_state, 3)}")
+# ===============================================================
+# OBA Odor K9 — Part 3
+# Odor Mitral State → Risk Bias Vector
+# ===============================================================
+
+import numpy as np
+
+# ----------------------------------------
+# (1) Risk Bias Mapper
+# ----------------------------------------
+# 将低维 mitral_state 映射为风险偏置
+# 注意：不做判断，只输出“地形参数”
+
+class OdorRiskBias:
+    def __init__(self,
+                 w_theta=0.6,
+                 w_instab=0.4):
+        self.w_theta = w_theta
+        self.w_instab = w_instab
+
+    def compute(self, mitral_state):
+        """
+        mitral_state : shape [n_units]
+        return:
+          delta_theta_softgate : scalar > 0
+          instability_gain     : scalar >= 1
+        """
+
+        # 1) 总体激活强度（风险暴露水平）
+        intensity = np.mean(np.abs(mitral_state))
+
+        # 2) 结构性分化程度（是否存在 dominant 模式）
+        variance = np.var(mitral_state)
+
+        # 3) Soft‑Gate 阈值偏置（提前终止更容易）
+        delta_theta = self.w_theta * intensity
+
+        # 4) Δ2 不稳定性放大（符号翻转更“致命”）
+        instability_gain = 1.0 + self.w_instab * variance
+
+        return {
+            "delta_theta_softgate": float(delta_theta),
+            "instability_gain": float(instability_gain),
+        }
+
+
+# ----------------------------------------
+# (2) Quick test using Part 2 output
+# ----------------------------------------
+if __name__ == "__main__":
+    # 假设你已经从 Part 2 得到了 mitral_state
+    # 这里直接用最后一步的 state 作为示例
+
+    example_mitral_state = mitral_state  # 来自你刚才的运行
+
+    bias_module = OdorRiskBias()
+    risk_bias = bias_module.compute(example_mitral_state)
+
+    print("Final mitral_state:")
+    print(np.round(example_mitral_state, 3))
+
+    print("\nRisk bias output:")
+    for k, v in risk_bias.items():
+        print(f"{k}: {v:.4f}")
+# ===============================================================
+# OBA Odor K9 — Part 4
+# Energy × Odor Risk Bias → Early Stop Test
+# ===============================================================
+
+import numpy as np
+
+# ----------------------------------------
+# (1) Simple Energy Trajectory Generator
+# ----------------------------------------
+def generate_energy_trajectory(E0=1.0, decay=0.05, T=20):
+    """
+    简单能态衰减模型：
+    E(t+1) = E(t) - decay
+    """
+    E = [E0]
+    for _ in range(T - 1):
+        E.append(max(0.0, E[-1] - decay))
+    return np.array(E)
+
+
+# ----------------------------------------
+# (2) Minimal Soft-Gate with odor bias
+# ----------------------------------------
+def run_softgate_with_odor(Energy, risk_bias):
+    """
+    Energy     : array [T]
+    risk_bias  : dict from Part 3
+    return:
+      stop_t or None
+    """
+    delta_theta = risk_bias["delta_theta_softgate"]
+
+    for t, E_t in enumerate(Energy):
+        F_t = E_t - delta_theta
+        if F_t < 0:
+            return t
+    return None
+
+
+# ----------------------------------------
+# (3) Experiment: same odor, different energy
+# ----------------------------------------
+if __name__ == "__main__":
+    # 使用你刚才得到的 risk_bias
+    bias = risk_bias
+
+    print("Risk bias used:")
+    print(bias)
+
+    # 两种初始能态
+    energy_high = generate_energy_trajectory(E0=1.0, decay=0.05, T=20)
+    energy_low  = generate_energy_trajectory(E0=0.6, decay=0.05, T=20)
+
+    stop_high = run_softgate_with_odor(energy_high, bias)
+    stop_low  = run_softgate_with_odor(energy_low, bias)
+
+    print("\nEarly-stop results (same odor):")
+    print(f"High energy stop_t: {stop_high}")
+    print(f"Low  energy stop_t: {stop_low}")
+# ===============================================================
+# OBA Odor K9 — Part 5
+# Δ2 + Instability Gain → Nonlinear Early Stop
+# ===============================================================
+
+import numpy as np
+
+# ----------------------------------------
+# (1) Energy trajectory with curvature
+# ----------------------------------------
+def generate_energy(E0=1.0, decay=0.05, noise=0.0, T=20):
+    """
+    带轻微随机扰动的能态轨迹，用于制造 Δ2
+    """
+    E = [E0]
+    rng = np.random.default_rng(0)
+
+    for _ in range(T - 1):
+        dE = decay + rng.normal(0, noise)
+        E.append(max(0.0, E[-1] - dE))
+
+    return np.array(E)
+
+
+# ----------------------------------------
+# (2) Soft-Gate with Δ2 + odor instability
+# ----------------------------------------
+def run_softgate_delta2(Energy, risk_bias):
+    """
+    Energy     : array [T]
+    risk_bias  : from Part 3
+    return:
+      stop_t or None
+    """
+    delta_theta = risk_bias["delta_theta_softgate"]
+    instab_gain = risk_bias["instability_gain"]
+
+    for t in range(1, len(Energy)):
+        delta2 = Energy[t] - Energy[t - 1]
+
+        F_t = (
+            Energy[t]
+            - delta_theta
+            - instab_gain * max(0.0, -delta2)
+        )
+
+        if F_t < 0:
+            return t
+    return None
+
+
+# ----------------------------------------
+# (3) Experiment: same odor, Δ2 enabled
+# ----------------------------------------
+if __name__ == "__main__":
+    bias = risk_bias
+
+    print("Risk bias:")
+    print(bias)
+
+    # 高能态：下降平缓
+    E_high = generate_energy(
+        E0=1.0, decay=0.05, noise=0.005, T=20
+    )
+
+    # 低能态：更容易陡降
+    E_low = generate_energy(
+        E0=0.6, decay=0.05, noise=0.015, T=20
+    )
+
+    stop_high = run_softgate_delta2(E_high, bias)
+    stop_low  = run_softgate_delta2(E_low, bias)
+
+    print("\nEarly-stop with Δ2 + instability:")
+    print(f"High energy stop_t: {stop_high}")
+    print(f"Low  energy stop_t: {stop_low}")
